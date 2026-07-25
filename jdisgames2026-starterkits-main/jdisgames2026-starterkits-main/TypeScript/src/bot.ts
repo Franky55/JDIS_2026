@@ -1,6 +1,13 @@
 import * as MessageProtocol from "./client/message_protocol";
 import { IBot } from "./bot_logic/ibot";
 
+const RESOURCE_PRIORITY: string[] = [
+  "chocolate",
+];
+
+const MAX_EXTRACTORS = 2;
+const MAX_PUMPS = 2;
+
 export class Bot implements IBot {
   public static readonly TOKEN_A = "BOTA-3qPe-XNTk-BFhJ";
   public static readonly TOKEN_B = "BOTB-3qPe-XNTk-BFhJ";
@@ -66,7 +73,7 @@ export class Bot implements IBot {
       return new MessageProtocol.DepositToBaseAction();
     }
 
-    if (bot.Inventory.length > 0 && this.companionAvailable(state)) {
+    if (bot.Inventory.length > 3 && this.companionAvailable(state)) {
       console.log("[TICK", state.CurrentTick, "] -> SendCompanionAction (items:", bot.Inventory.length + ")");
       return new MessageProtocol.SendCompanionAction();
     }
@@ -76,12 +83,34 @@ export class Bot implements IBot {
     }
 
     if (this.returningToBase) {
-      const baseCenter = new MessageProtocol.Position(
-        state.Base.Position.X + Math.floor(state.Base.Width / 2),
-        state.Base.Position.Y + Math.floor(state.Base.Height / 2),
-      );
-      const next = this.stepTowardAvoid(bot.Position, baseCenter, state);
+      const baseTarget = this.findClosestWalkableBaseTile(bot.Position, state.Base, state);
+      const next = this.nextStep(bot.Position, baseTarget, state);
       console.log("[TICK", state.CurrentTick, "] -> move to base:", next.X + "," + next.Y);
+      this.updateStuck(bot.Position);
+      return new MessageProtocol.MoveAction(next);
+    }
+
+    const canPlaceStructure = state.Team && (
+      state.Team.NumberOfExtractor < MAX_EXTRACTORS ||
+      state.Team.NumberOfPump < MAX_PUMPS
+    );
+    const structureTarget = canPlaceStructure
+      ? this.findBestStructureTarget(state)
+      : null;
+
+    if (structureTarget !== null) {
+      const { resource, action } = structureTarget;
+
+      if (this.isAdjacent(bot.Position, resource.Position)) {
+        console.log("[TICK", state.CurrentTick, "] -> Place" + (action === "extractor" ? "Extractor" : "Pump") + "Action at", resource.Position.X + "," + resource.Position.Y);
+        this.stuckTicks = 0;
+        return action === "extractor"
+          ? new MessageProtocol.PlaceExtractorAction(resource.Position)
+          : new MessageProtocol.PlacePumpAction(resource.Position);
+      }
+
+      const next = this.nextStep(bot.Position, resource.Position, state);
+      console.log("[TICK", state.CurrentTick, "] -> move to place " + (action === "extractor" ? "extractor" : "pump") + ":", next.X + "," + next.Y);
       this.updateStuck(bot.Position);
       return new MessageProtocol.MoveAction(next);
     }
@@ -93,7 +122,7 @@ export class Bot implements IBot {
       if (this.ticksWithoutResource % 10 === 0) {
         this.rotateDirection();
       }
-      const next = this.stepTowardAvoid(
+      const next = this.nextStep(
         bot.Position,
         new MessageProtocol.Position(bot.Position.X + this.exploreDx, bot.Position.Y + this.exploreDy),
         state,
@@ -111,7 +140,7 @@ export class Bot implements IBot {
       return new MessageProtocol.GatherNodeAction(target.Position);
     }
 
-    const next = this.stepTowardAvoid(bot.Position, target.Position, state);
+    const next = this.nextStep(bot.Position, target.Position, state);
     console.log("[TICK", state.CurrentTick, "] -> move to resource:", next.X + "," + next.Y);
     this.updateStuck(bot.Position);
     return new MessageProtocol.MoveAction(next);
@@ -123,6 +152,7 @@ export class Bot implements IBot {
       if (this.stuckTicks >= 5 && this.randomMovesLeft === 0) {
         console.log("[STUCK] Triggering random walk for 5 moves");
         this.randomMovesLeft = 5;
+        this.returningToBase = false;
         this.stuckTicks = 0;
       }
     } else {
@@ -146,7 +176,20 @@ export class Bot implements IBot {
     for (const c of candidates) {
       if (this.isWalkable(c, state)) return c;
     }
-    return from;
+
+    let best: MessageProtocol.Position | null = null;
+    let bestDist = Infinity;
+    for (const [dx, dy] of Bot.DIRECTIONS) {
+      const p = new MessageProtocol.Position(from.X + dx, from.Y + dy);
+      if (this.isWalkable(p, state)) {
+        const dist = this.manhattan(p, to);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = p;
+        }
+      }
+    }
+    return best ?? from;
   }
 
   private getStepCandidates(from: MessageProtocol.Position, to: MessageProtocol.Position): MessageProtocol.Position[] {
@@ -255,9 +298,37 @@ export class Bot implements IBot {
   }
 
   private nextStep(from: MessageProtocol.Position, to: MessageProtocol.Position, state: MessageProtocol.GameState): MessageProtocol.Position {
-    const path = this.findPath(from, to, state);
-    if (path.length >= 2) return path[1];
+    if (from.X === to.X && from.Y === to.Y) return from;
+
+    if (this.isWalkable(to, state)) {
+      const path = this.findPath(from, to, state);
+      if (path.length >= 2) return path[1];
+      return this.stepTowardAvoid(from, to, state);
+    }
+
+    const adj = this.closestWalkableAdjacent(to, state);
+    if (adj !== null) {
+      const path = this.findPath(from, adj, state);
+      if (path.length >= 2) return path[1];
+    }
+
     return this.stepTowardAvoid(from, to, state);
+  }
+
+  private closestWalkableAdjacent(pos: MessageProtocol.Position, state: MessageProtocol.GameState): MessageProtocol.Position | null {
+    let best: MessageProtocol.Position | null = null;
+    let bestDist = Infinity;
+    for (const [dx, dy] of Bot.CARDINAL) {
+      const p = new MessageProtocol.Position(pos.X + dx, pos.Y + dy);
+      if (this.isWalkable(p, state)) {
+        const dist = this.manhattan(pos, p);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = p;
+        }
+      }
+    }
+    return best;
   }
 
   private rotateDirection(): void {
@@ -273,6 +344,27 @@ export class Bot implements IBot {
       botPos.X < base.Position.X + base.Width &&
       botPos.Y >= base.Position.Y &&
       botPos.Y < base.Position.Y + base.Height
+    );
+  }
+
+  private findClosestWalkableBaseTile(from: MessageProtocol.Position, base: MessageProtocol.BaseInfo, state: MessageProtocol.GameState): MessageProtocol.Position {
+    let best: MessageProtocol.Position | null = null;
+    let bestDist = Infinity;
+    for (let x = base.Position.X; x < base.Position.X + base.Width; x++) {
+      for (let y = base.Position.Y; y < base.Position.Y + base.Height; y++) {
+        const p = new MessageProtocol.Position(x, y);
+        if (this.isWalkable(p, state)) {
+          const dist = this.manhattan(from, p);
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = p;
+          }
+        }
+      }
+    }
+    return best ?? new MessageProtocol.Position(
+      base.Position.X + Math.floor(base.Width / 2),
+      base.Position.Y + Math.floor(base.Height / 2),
     );
   }
 
@@ -294,21 +386,31 @@ export class Bot implements IBot {
 
   private findClosestResource(state: MessageProtocol.GameState): MessageProtocol.Resource | null {
     const bot = state.Bot!;
-    let closest: MessageProtocol.Resource | null = null;
-    let closestDist = Infinity;
+    const candidates: MessageProtocol.Resource[] = [];
 
     for (const res of state.VisibleResources) {
       if (res.CurrentAmount <= 0) continue;
-      if (res.CanHostPump && !res.CanHostExtractor) continue;
-
-      const dist = Math.abs(bot.Position.X - res.Position.X) + Math.abs(bot.Position.Y - res.Position.Y);
-      if (dist < closestDist) {
-        closestDist = dist;
-        closest = res;
-      }
+      if (res.CanHostPump && !res.CanHostExtractor && !this.hasAllyStructureAt(res.Position, "Pump", state)) continue;
+      candidates.push(res);
     }
 
-    return closest;
+    if (candidates.length === 0) return null;
+
+    candidates.sort((a, b) => {
+      const pa = RESOURCE_PRIORITY.indexOf(a.Name);
+      const pb = RESOURCE_PRIORITY.indexOf(b.Name);
+      const rankA = pa === -1 ? RESOURCE_PRIORITY.length : pa;
+      const rankB = pb === -1 ? RESOURCE_PRIORITY.length : pb;
+      if (rankA !== rankB) return rankA - rankB;
+      const aWorked = this.hasAllyStructureAt(a.Position, "Extractor", state) || this.hasAllyStructureAt(a.Position, "Pump", state);
+      const bWorked = this.hasAllyStructureAt(b.Position, "Extractor", state) || this.hasAllyStructureAt(b.Position, "Pump", state);
+      if (aWorked !== bWorked) return aWorked ? 1 : -1;
+      const distA = Math.abs(bot.Position.X - a.Position.X) + Math.abs(bot.Position.Y - a.Position.Y);
+      const distB = Math.abs(bot.Position.X - b.Position.X) + Math.abs(bot.Position.Y - b.Position.Y);
+      return distA - distB;
+    });
+
+    return candidates[0];
   }
 
   private companionAvailable(state: MessageProtocol.GameState): boolean {
@@ -317,5 +419,50 @@ export class Bot implements IBot {
     if (maxCompanions <= 0) return false;
     const activeCompanions = state.VisibleCompanions.filter(c => c.IsAlly).length;
     return activeCompanions < maxCompanions;
+  }
+
+  private hasAllyStructureAt(pos: MessageProtocol.Position, type: string, state: MessageProtocol.GameState): boolean {
+    return state.VisibleStructures.some(
+      s => s.IsAlly && s.Type === type && s.Position.X === pos.X && s.Position.Y === pos.Y,
+    );
+  }
+
+  private findBestStructureTarget(state: MessageProtocol.GameState): { resource: MessageProtocol.Resource; action: "extractor" | "pump" } | null {
+    const bot = state.Bot!;
+    const team = state.Team;
+    if (!team) return null;
+
+    let bestPump: MessageProtocol.Resource | null = null;
+    let bestPumpDist = Infinity;
+    let bestExtractor: MessageProtocol.Resource | null = null;
+    let bestExtractorDist = Infinity;
+
+    for (const res of state.VisibleResources) {
+      if (res.CurrentAmount <= 0) continue;
+      const dist = this.manhattan(bot.Position, res.Position);
+
+      if (res.CanHostPump && team.NumberOfPump < MAX_PUMPS && !this.hasAllyStructureAt(res.Position, "Pump", state)) {
+        if (dist < bestPumpDist) {
+          bestPumpDist = dist;
+          bestPump = res;
+        }
+      }
+
+      if (res.CanHostExtractor && team.NumberOfExtractor < MAX_EXTRACTORS && !this.hasAllyStructureAt(res.Position, "Extractor", state)) {
+        if (dist < bestExtractorDist) {
+          bestExtractorDist = dist;
+          bestExtractor = res;
+        }
+      }
+    }
+
+    if (bestPump !== null && bestExtractor !== null) {
+      return bestPumpDist <= bestExtractorDist
+        ? { resource: bestPump, action: "pump" }
+        : { resource: bestExtractor, action: "extractor" };
+    }
+    if (bestPump !== null) return { resource: bestPump, action: "pump" };
+    if (bestExtractor !== null) return { resource: bestExtractor, action: "extractor" };
+    return null;
   }
 }
