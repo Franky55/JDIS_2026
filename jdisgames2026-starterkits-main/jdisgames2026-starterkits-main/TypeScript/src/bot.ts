@@ -1,8 +1,27 @@
 import * as MessageProtocol from "./client/message_protocol";
 import { IBot } from "./bot_logic/ibot";
 
+const EXTRACTOR_PRIORITY: string[] = [
+  "sugar_cane",
+  "milk_chocolate",
+  "waffle",
+  "dark_chocolate",
+  "white_chocolate",
+  "ice_cream",
+  "gelatin",
+  "mint",
+  "nut",
+];
+
+const PUMP_PRIORITY: string[] = [
+  "corn_syrup",
+  "maple_syrup",
+  "vanilla",
+  "soda",
+];
+
 const RESOURCE_PRIORITY: string[] = [
-  "chocolate",
+  ...EXTRACTOR_PRIORITY,
 ];
 
 const MAX_EXTRACTORS = 2;
@@ -73,7 +92,7 @@ export class Bot implements IBot {
       return new MessageProtocol.DepositToBaseAction();
     }
 
-    if (bot.Inventory.length > 3 && this.companionAvailable(state)) {
+    if (bot.Inventory.length > 2 && this.companionAvailable(state)) {
       console.log("[TICK", state.CurrentTick, "] -> SendCompanionAction (items:", bot.Inventory.length + ")");
       return new MessageProtocol.SendCompanionAction();
     }
@@ -389,8 +408,9 @@ export class Bot implements IBot {
     const candidates: MessageProtocol.Resource[] = [];
 
     for (const res of state.VisibleResources) {
+      console.log("[RESOURCE]", res.Name, "loot:", res.LootItem, "amount:", res.CurrentAmount, "extractor:", res.CanHostExtractor, "pump:", res.CanHostPump);
       if (res.CurrentAmount <= 0) continue;
-      if (res.CanHostPump && !res.CanHostExtractor && !this.hasAllyStructureAt(res.Position, "Pump", state)) continue;
+      if (res.CanHostPump && !res.CanHostExtractor) continue;
       candidates.push(res);
     }
 
@@ -432,37 +452,38 @@ export class Bot implements IBot {
     const team = state.Team;
     if (!team) return null;
 
-    let bestPump: MessageProtocol.Resource | null = null;
-    let bestPumpDist = Infinity;
-    let bestExtractor: MessageProtocol.Resource | null = null;
-    let bestExtractorDist = Infinity;
+    let best: MessageProtocol.Resource | null = null;
+    let bestAction: "extractor" | "pump" = "extractor";
+    let bestScore = Infinity;
 
     for (const res of state.VisibleResources) {
       if (res.CurrentAmount <= 0) continue;
       const dist = this.manhattan(bot.Position, res.Position);
 
       if (res.CanHostPump && team.NumberOfPump < MAX_PUMPS && !this.hasAllyStructureAt(res.Position, "Pump", state)) {
-        if (dist < bestPumpDist) {
-          bestPumpDist = dist;
-          bestPump = res;
+        const rank = PUMP_PRIORITY.indexOf(res.Name);
+        const priority = rank === -1 ? PUMP_PRIORITY.length : rank;
+        const score = priority * 1000 + dist;
+        if (score < bestScore) {
+          bestScore = score;
+          best = res;
+          bestAction = "pump";
         }
       }
 
       if (res.CanHostExtractor && team.NumberOfExtractor < MAX_EXTRACTORS && !this.hasAllyStructureAt(res.Position, "Extractor", state)) {
-        if (dist < bestExtractorDist) {
-          bestExtractorDist = dist;
-          bestExtractor = res;
+        const rank = EXTRACTOR_PRIORITY.indexOf(res.Name);
+        const priority = rank === -1 ? EXTRACTOR_PRIORITY.length : rank;
+        const score = priority * 1000 + dist;
+        if (score < bestScore) {
+          bestScore = score;
+          best = res;
+          bestAction = "extractor";
         }
       }
     }
 
-    if (bestPump !== null && bestExtractor !== null) {
-      return bestPumpDist <= bestExtractorDist
-        ? { resource: bestPump, action: "pump" }
-        : { resource: bestExtractor, action: "extractor" };
-    }
-    if (bestPump !== null) return { resource: bestPump, action: "pump" };
-    if (bestExtractor !== null) return { resource: bestExtractor, action: "extractor" };
-    return null;
+    if (best === null) return null;
+    return { resource: best, action: bestAction };
   }
 }
